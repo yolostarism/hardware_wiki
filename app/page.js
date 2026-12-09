@@ -636,7 +636,7 @@ export default function Home() {
     return (
       <div key={folder.id} className="border border-gray-200 dark:border-zinc-800 rounded-lg overflow-hidden">
         <div className="flex items-stretch">
-          <button type="button" onClick={() => openFolder(fullFolder)} className="flex-1 flex items-center justify-between gap-3 px-4 py-3 text-left hover:bg-gray-50 dark:hover:bg-zinc-900 transition">
+          <button type="button" onClick={() => { setExpandedFolderIds(cur => cur.includes(folder.id) ? cur : [...cur, folder.id]); openFolder(fullFolder); }} className="flex-1 flex items-center justify-between gap-3 px-4 py-3 text-left hover:bg-gray-50 dark:hover:bg-zinc-900 transition">
             <span className="flex items-center gap-3 min-w-0">
               <Folder size={17} className="text-blue-500 shrink-0" />
               <span className="min-w-0">
@@ -1223,7 +1223,10 @@ export default function Home() {
             <>
               <button
                 type="button"
-                onClick={() => openFolder(allFolders.find(item => item.id === node.id) || node)}
+                onClick={() => {
+                  setNavOpen(prev => ({ ...prev, [node.id]: true }));
+                  openFolder(allFolders.find(item => item.id === node.id) || node);
+                }}
                 onDoubleClick={(event) => { event.stopPropagation(); beginRename(node); }}
                 className={cx(
                   'min-w-0 flex-1 truncate py-[5px] pr-2 text-left text-[13.5px] leading-5',
