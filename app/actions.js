@@ -72,8 +72,8 @@ export async function getDirectories() {
 // 2. 获取某一篇文章的内容（只读，公开）
 export async function getDocument(id) {
   try {
-    const { rows } = await sql`SELECT content FROM documents WHERE id = ${id};`;
-    return { success: true, content: rows[0]?.content || "" };
+    const { rows } = await sql`SELECT content, updated_at FROM documents WHERE id = ${id};`;
+    return { success: true, content: rows[0]?.content || "", updatedAt: rows[0]?.updated_at ? new Date(rows[0].updated_at).toISOString() : null };
   } catch (error) {
     return { success: false, error: error.message };
   }
@@ -153,14 +153,15 @@ export async function searchDocuments(query, limit = 40) {
 export async function updateDocument(id, content) {
   try {
     if (!(await isOwner(sql))) return DENIED;
-    await sql`
+    const { rows } = await sql`
       INSERT INTO documents (id, content, updated_at)
       VALUES (${id}, ${content}, CURRENT_TIMESTAMP)
       ON CONFLICT (id) DO UPDATE
-      SET content = EXCLUDED.content, updated_at = CURRENT_TIMESTAMP;
+      SET content = EXCLUDED.content, updated_at = CURRENT_TIMESTAMP
+      RETURNING updated_at;
     `;
     bustCache();
-    return { success: true };
+    return { success: true, updatedAt: new Date(rows[0].updated_at).toISOString() };
   } catch (error) {
     return { success: false, error: error.message };
   }

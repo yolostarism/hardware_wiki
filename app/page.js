@@ -59,6 +59,8 @@ export default function Home() {
   const [libraryStats, setLibraryStats] = useState(null);
 
   const [markdownContent, setMarkdownContent] = useState("");
+  const [updatedAt, setUpdatedAt] = useState(null);
+  const openedId = useRef(null);
   const [activeTitle, setActiveTitle] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [movingNode, setMovingNode] = useState(null);
@@ -203,7 +205,9 @@ export default function Home() {
       const contentToSave = autoSpacingEnabled ? formatMarkdownSpacing(markdownContent) : markdownContent;
       if (contentToSave !== markdownContent) setMarkdownContent(contentToSave);
       const res = await updateDocument(activeFileId, contentToSave);
+      if (openedId.current !== activeFileId) return;
       if (res.success) {
+        setUpdatedAt(res.updatedAt);
         lastSavedContentRef.current = contentToSave;
         setAutoSaveStatus('saved');
       } else {
@@ -392,12 +396,16 @@ export default function Home() {
     setActiveFileId(file.id);
     setActiveFolderId(file.parentKey || file.parent_id || null);
     setSearchQuery('');
+    openedId.current = file.id;
+    setUpdatedAt(null);
     setActiveTitle(file.name);
     setIsEditing(false);
     setMarkdownContent("加载云端数据中...");
     persistRecentDoc(file);
     const res = await getDocument(file.id);
+    if (openedId.current !== file.id) return;
     if (res.success) {
+      setUpdatedAt(res.updatedAt);
       setMarkdownContent(res.content);
       lastSavedContentRef.current = res.content;
       setAutoSaveStatus('saved');
@@ -437,7 +445,9 @@ export default function Home() {
     const contentToSave = autoSpacingEnabled ? formatMarkdownSpacing(markdownContent) : markdownContent;
     if (contentToSave !== markdownContent) setMarkdownContent(contentToSave);
     const res = await updateDocument(activeFileId, contentToSave);
+    if (openedId.current !== activeFileId) return;
     if (res.success) {
+      setUpdatedAt(res.updatedAt);
       lastSavedContentRef.current = contentToSave;
       setAutoSaveStatus('saved');
       showToast('已保存');
@@ -1600,6 +1610,13 @@ export default function Home() {
         </div>
 
         <h1 className="mt-3 text-[30px] font-semibold leading-tight tracking-tight text-zinc-900 dark:text-zinc-50">{activeTitle}</h1>
+        {updatedAt && (
+          <time dateTime={updatedAt} className="mt-2 block text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
+            最后修改 {new Date(updatedAt).toLocaleString('sv-SE', {
+              timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium'
+            })}（北京时间）
+          </time>
+        )}
 
         <div className="mt-4 flex flex-wrap items-center gap-2 border-b border-zinc-200 pb-4 dark:border-zinc-800">
           {isUploading && <span className="animate-pulse text-[12px] text-blue-500">图片上传中…</span>}
