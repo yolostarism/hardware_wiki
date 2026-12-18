@@ -61,7 +61,7 @@ export async function getSessionRole() {
 export async function getDirectories() {
   try {
     return await cached('directories', async () => {
-      const { rows } = await sql`SELECT * FROM directories ORDER BY created_at ASC;`;
+      const { rows } = await sql`SELECT * FROM directories WHERE trash_root IS NULL ORDER BY created_at ASC;`;
       return { success: true, data: rows };
     });
   } catch (error) {
@@ -72,7 +72,8 @@ export async function getDirectories() {
 // 2. 获取某一篇文章的内容（只读，公开）
 export async function getDocument(id) {
   try {
-    const { rows } = await sql`SELECT content, updated_at FROM documents WHERE id = ${id};`;
+    const { rows } = await sql`SELECT content, updated_at FROM documents WHERE id = ${id} AND EXISTS (SELECT 1 FROM directories WHERE id=${id} AND trash_root IS NULL);`;
+    if (!rows.length) return { success: false };
     return { success: true, content: rows[0]?.content || "", updatedAt: rows[0]?.updated_at ? new Date(rows[0].updated_at).toISOString() : null };
   } catch (error) {
     return { success: false, error: error.message };
@@ -101,34 +102,62 @@ export async function addNode(id, name, type, parentId) {
   }
 }
 
-// 4. 删除节点：目录连同所有子孙目录、子孙文章一起删（递归 CTE）
+// 只标记仍在目录树内的节点，保留此前单独移入回收站的子树。
 export async function deleteNode(id) {
   try {
     if (!(await isOwner(sql))) return DENIED;
-    await sql`
-      WITH RECURSIVE subtree AS (
-        SELECT id FROM directories WHERE id = ${id}
-        UNION ALL
-        SELECT d.id FROM directories d INNER JOIN subtree s ON d.parent_id = s.id
-      )
-      DELETE FROM documents WHERE id IN (SELECT id FROM subtree);
-    `;
     const result = await sql`
       WITH RECURSIVE subtree AS (
-        SELECT id FROM directories WHERE id = ${id}
-        UNION ALL
-        SELECT d.id FROM directories d INNER JOIN subtree s ON d.parent_id = s.id
+        SELECT id FROM directories WHERE id = ${id} AND trash_root IS NULL
+        UNION
+        SELECT d.id FROM directories d JOIN subtree s ON d.parent_id = s.id
+        WHERE d.trash_root IS NULL
       )
-      DELETE FROM directories WHERE id IN (SELECT id FROM subtree);
-    `;
+      UPDATE directories SET trash_root = ${id}, trashed_at = now()
+      WHERE id IN (SELECT id FROM subtree) AND trash_root IS NULL RETURNING id`;
     bustCache();
-    return { success: true, deleted: result.rowCount ?? 0 };
-  } catch (error) {
-    return { success: false, error: error.message };
-  }
+    return { success: result.rows.length > 0, deleted: result.rows.length };
+  } catch (error) { return { success: false, error: error.message }; }
 }
 
-// 4b. 搜索正文：命中返回所属文章 + 命中位置上下文
+export async function recoveryList(docId) {
+  try {
+    if (!(await isOwner(sql))) return DENIED;
+    const result = docId ? await sql`
+      SELECT revision::text AS id, saved_at AS stamp, length(content) AS size
+      FROM wiki_revisions WHERE doc_id = ${docId} ORDER BY wiki_revisions.revision DESC`
+      : await sql`
+      SELECT r.id, r.name, r.type, r.trashed_at AS stamp, p.name AS parent,
+        (SELECT count(*) FROM directories d WHERE d.trash_root = r.id) AS size
+      FROM directories r LEFT JOIN directories p ON p.id=r.parent_id
+      WHERE r.trash_root=r.id ORDER BY r.trashed_at DESC`;
+    return { success: true, rows: result.rows.map(r => ({ ...r, stamp: r.stamp ? new Date(r.stamp).toISOString() : null })) };
+  } catch (error) { return { success: false, error: error.message }; }
+}
+
+export async function previewRevision(docId, revision) {
+  if (!(await isOwner(sql))) return DENIED;
+  const { rows } = await sql`SELECT content FROM wiki_revisions WHERE doc_id=${docId} AND revision=${revision}`;
+  return rows.length ? { success: true, content: rows[0].content || '' } : { success: false };
+}
+
+export async function restoreTree(id) {
+  try {
+    if (!(await isOwner(sql))) return DENIED;
+    const result = await sql`
+      UPDATE directories SET trash_root=NULL, trashed_at=NULL
+      WHERE trash_root=${id} AND EXISTS (
+        SELECT 1 FROM directories r WHERE r.id=${id} AND r.trash_root=r.id
+          AND (r.parent_id IS NULL OR EXISTS (
+            SELECT 1 FROM directories p WHERE p.id=r.parent_id AND p.trash_root IS NULL))
+          AND NOT EXISTS (SELECT 1 FROM directories n WHERE n.trash_root IS NULL
+            AND n.parent_id IS NOT DISTINCT FROM r.parent_id AND n.name=r.name)
+      ) RETURNING id`;
+    bustCache();
+    return result.rows.length ? { success: true } : { success: false, error: '请先恢复上级目录，或改名原位置的同名项，再刷新回收站。' };
+  } catch (error) { return { success: false, error: error.message }; }
+}
+
 export async function searchDocuments(query, limit = 40) {
   try {
     const q = String(query || '').trim();
@@ -138,7 +167,7 @@ export async function searchDocuments(query, limit = 40) {
       SELECT dir.id, dir.name, dir.parent_id,
              substring(d.content from greatest(1, strpos(lower(d.content), lower(${q})) - 30) for 150) AS snippet
       FROM documents d
-      INNER JOIN directories dir ON dir.id = d.id
+      INNER JOIN directories dir ON dir.id = d.id AND dir.trash_root IS NULL
       WHERE d.content ILIKE ${like}
       ORDER BY d.updated_at DESC NULLS LAST
       LIMIT ${limit};
@@ -156,6 +185,7 @@ export async function updateDocument(id, content, updatedAt) {
     const { rows } = await sql`
       UPDATE documents SET content = ${content}, updated_at = CURRENT_TIMESTAMP
       WHERE id = ${id}
+        AND EXISTS (SELECT 1 FROM directories WHERE id=${id} AND trash_root IS NULL)
         AND date_trunc('milliseconds', updated_at) IS NOT DISTINCT FROM ${updatedAt}::timestamptz
       RETURNING updated_at;
     `;
@@ -171,7 +201,7 @@ export async function updateDocument(id, content, updatedAt) {
 export async function renameNode(id, newName) {
   try {
     if (!(await isOwner(sql))) return DENIED;
-    await sql`UPDATE directories SET name = ${newName} WHERE id = ${id};`;
+    await sql`UPDATE directories SET name = ${newName} WHERE id = ${id} AND trash_root IS NULL;`;
     bustCache();
     return { success: true };
   } catch (error) {
@@ -183,7 +213,7 @@ export async function renameNode(id, newName) {
 export async function moveNode(id, newParentId) {
   try {
     if (!(await isOwner(sql))) return DENIED;
-    await sql`UPDATE directories SET parent_id = ${newParentId} WHERE id = ${id};`;
+    await sql`UPDATE directories SET parent_id = ${newParentId} WHERE id = ${id} AND trash_root IS NULL;`;
     bustCache();
     return { success: true };
   } catch (error) {
@@ -198,7 +228,7 @@ export async function getLibraryStats() {
     const recent = await sql`
       SELECT dir.id, dir.name, dir.parent_id, d.updated_at, length(d.content) AS len
       FROM documents d
-      INNER JOIN directories dir ON dir.id = d.id
+      INNER JOIN directories dir ON dir.id = d.id AND dir.trash_root IS NULL
       WHERE d.content IS NOT NULL AND length(d.content) >= 200
       ORDER BY d.updated_at DESC NULLS LAST
       LIMIT 8;
@@ -207,7 +237,7 @@ export async function getLibraryStats() {
       SELECT dir.id, dir.name, dir.parent_id, length(d.content) AS len
       FROM directories dir
       LEFT JOIN documents d ON d.id = dir.id
-      WHERE dir.type = 'file' AND coalesce(length(d.content), 0) < 50
+      WHERE dir.trash_root IS NULL AND dir.type = 'file' AND coalesce(length(d.content), 0) < 50
       ORDER BY dir.created_at ASC;
     `;
     return {

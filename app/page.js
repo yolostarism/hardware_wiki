@@ -7,6 +7,7 @@ import {
   Edit2, Save, FilePlus, FolderPlus, MoveRight, Trash2, Pencil, GripVertical, MoreHorizontal,
   Sun, Moon, Clock, Star, Home as HomeIcon, ChevronLeft, ChevronRight, MapPin, Menu, X
 } from 'lucide-react';
+import Recovery from './Recovery';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import nextDynamic from 'next/dynamic'; 
@@ -31,6 +32,7 @@ function clearDraft(id) {
 }
 
 export default function Home() {
+  const [recovery, setRecovery] = useState(null);
   const [userRole, setUserRole] = useState(null);
   const [showLogin, setShowLogin] = useState(false);
   const [loginPass, setLoginPass] = useState('');
@@ -974,8 +976,8 @@ export default function Home() {
     const isFolder = node.type === 'folder';
     const confirmed = window.confirm(
       isFolder
-        ? '删除目录「' + node.name + '」？里面的子目录和文章会一起删掉，不能撤销。'
-        : '删除文章「' + node.name + '」？正文会一起删掉，不能撤销。'
+        ? '移入回收站「' + node.name + '」？子目录和文章可一起恢复。'
+        : '移入回收站「' + node.name + '」？可从回收站恢复。'
     );
     if (!confirmed) return;
     const res = await deleteNode(node.id);
@@ -983,13 +985,15 @@ export default function Home() {
       showToast('删除失败：' + (res?.error || '未知错误'));
       return;
     }
-    if (activeFileId === node.id) {
+    if (activeFileId === node.id || (isFolder && (activeFolderId === node.id || isDescendant(activeFolderId, node.id)))) {
+      openedId.current = null;
+      setActiveFolderId(null);
       setActiveFileId(null);
       setIsEditing(false);
     }
     if (activeFolderId === node.id) setActiveFolderId(null);
     await loadTreeData();
-    showToast(isFolder ? '已删除目录：' + node.name + (res.deleted ? '（连同 ' + (res.deleted - 1) + ' 项）' : '') : '已删除：' + node.name);
+    showToast(isFolder ? '目录已移入回收站：' + node.name + (res.deleted ? '（连同 ' + (res.deleted - 1) + ' 项）' : '') : '已移入回收站：' + node.name);
   };
 
   const isDescendant = (candidateId, ancestorId) => {
@@ -1099,7 +1103,7 @@ export default function Home() {
         {item('移动到…', <MoveRight size={13} />, () => startMovingFile(node))}
         {node.type === 'folder' && item('新建子目录', <FolderPlus size={13} />, () => handleCreateNode(node.id, 'folder'))}
         {node.type === 'folder' && item('新建文章', <FilePlus size={13} />, () => handleCreateNode(node.id, 'file'))}
-        {item('删除', <Trash2 size={13} />, () => handleDeleteNode(node), true)}
+        {item('移入回收站', <Trash2 size={13} />, () => handleDeleteNode(node), true)}
       </div>
     );
   };
@@ -1633,6 +1637,11 @@ export default function Home() {
         )}
 
         <div className="mt-4 flex flex-wrap items-center gap-2 border-b border-zinc-200 pb-4 dark:border-zinc-800">
+          {isAdmin && ready && !isEditing && activeFile && (
+            <button className="inline-flex items-center gap-1.5 rounded-md border border-zinc-200 px-2.5 py-1.5 text-[12.5px] hover:text-blue-600 dark:border-zinc-800" onClick={() => setRecovery({ doc: { id: activeFileId, name: activeTitle, content: markdownContent, updatedAt } })}>
+              <Clock size={13} /> 历史版本
+            </button>
+          )}
           {isUploading && <span className="animate-pulse text-[12px] text-blue-500">图片上传中…</span>}
           {isEditing && <span role="status" className="text-xs text-zinc-500">
             {saveState || (dirty ? '草稿仅在本标签页，尚未保存' : '无未保存修改')}
@@ -1652,7 +1661,7 @@ export default function Home() {
             </button>
           )}
           {isAdmin && activeFile && !isEditing && (
-            <button type="button" onClick={() => handleDeleteNode(activeFile)} title="删除这篇文章" className="inline-flex items-center gap-1.5 rounded-md border border-zinc-200 px-2 py-1.5 text-[12.5px] text-zinc-500 transition hover:border-red-300 hover:bg-red-50 hover:text-red-600 dark:border-zinc-800 dark:text-zinc-400 dark:hover:border-red-900 dark:hover:bg-red-950/30">
+            <button type="button" onClick={() => handleDeleteNode(activeFile)} title="移入回收站" className="inline-flex items-center gap-1.5 rounded-md border border-zinc-200 px-2 py-1.5 text-[12.5px] text-zinc-500 transition hover:border-red-300 hover:bg-red-50 hover:text-red-600 dark:border-zinc-800 dark:text-zinc-400 dark:hover:border-red-900 dark:hover:bg-red-950/30">
               <Trash2 size={13} />
             </button>
           )}
@@ -1781,6 +1790,7 @@ export default function Home() {
             <button type="button" onClick={openHome} className={cx('flex-1 rounded-md px-2 py-1.5 text-left text-[13.5px] transition', !activeFileId && !activeFolderId && !searchQuery.trim() ? 'bg-blue-50 font-medium text-blue-700 dark:bg-blue-500/10 dark:text-blue-300' : 'text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800/60')}>
               学习首页
             </button>
+            {isAdmin && !isEditing && <button onClick={() => setRecovery({ doc: null })} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-zinc-500 hover:text-blue-600 dark:text-zinc-400"><Trash2 size={13} /> 回收站</button>}
             {isAdmin && !movingNode && (
               <button type="button" onClick={() => handleCreateNode('root', 'folder')} title="添加根目录" className="rounded p-1 text-zinc-400 hover:text-blue-600">
                 <PlusCircle size={14} />
@@ -1815,6 +1825,16 @@ export default function Home() {
         </main>
       </div>
 
+      {isAdmin && recovery && <Recovery doc={recovery.doc} onClose={() => setRecovery(null)} onRestored={version => {
+        if (version) {
+          setMarkdownContent(version.content);
+          lastSavedContentRef.current = version.content;
+          setUpdatedAt(version.updatedAt);
+        }
+        setRecovery(null);
+        loadTreeData();
+        showToast(version ? '正文已恢复，原版本仍保留' : '已恢复到原位置');
+      }} />}
       {lightboxSrc && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-4 cursor-zoom-out" onClick={() => setLightboxSrc(null)}>
           <img src={lightboxSrc} alt="放大预览" className="max-h-full max-w-full rounded-lg object-contain shadow-2xl" />
