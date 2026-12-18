@@ -7,6 +7,8 @@ import {
   Edit2, Save, FilePlus, FolderPlus, MoveRight, Trash2, Pencil, GripVertical, MoreHorizontal,
   Sun, Moon, Clock, Star, Home as HomeIcon, ChevronLeft, ChevronRight, MapPin, Menu, X
 } from 'lucide-react';
+import { TagCloud, NoteTags, InsertLink, Connections } from './Knowledge';
+import { wikiLinks } from '../lib/knowledge.mjs';
 import Recovery from './Recovery';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -108,11 +110,10 @@ export default function Home() {
   };
 
   const allFiles = useMemo(() => flattenFiles(directories), [directories]);
-  // 正文双链候选：库内其他文章标题（≥3 字），长的优先匹配
-  const linkableDocs = useMemo(() => {
-    return allFiles.filter((f) => f.id !== activeFileId && f.name && f.name.length >= 3)
-      .sort((a, b) => b.name.length - a.name.length);
-  }, [allFiles, activeFileId]);
+  const noteLinks = useMemo(() => () => {
+    const transform = wikiLinks(allFiles, activeFileId);
+    return tree => { transform(tree); };
+  }, [allFiles,activeFileId]);
   const activeFile = allFiles.find(file => file.id === activeFileId);
   const siblingFiles = activeFile ? allFiles.filter(file => file.parentKey === activeFile.parentKey) : [];
   const activeSiblingIndex = siblingFiles.findIndex(file => file.id === activeFileId);
@@ -223,6 +224,11 @@ export default function Home() {
     return true;
   };
 
+  const refreshIndex = async () => {
+    const res = await getDirectories();
+    if (!res.success) throw new Error('标签索引读取失败');
+    setDirectories(buildTree(res.data, null));
+  };
   const loadTreeData = async () => {
     setIsLoading(true);
     const res = await getDirectories();
@@ -312,7 +318,7 @@ export default function Home() {
 
   useEffect(() => {
     const q = searchQuery.trim();
-    if (q.length < 2) {
+    if (q.startsWith('#') || q.length < 2) {
       setContentHits([]);
       return;
     }
@@ -456,6 +462,7 @@ export default function Home() {
       clearDraft(activeFileId);
       setUpdatedAt(res.updatedAt);
       setSaveState('');
+      refreshIndex().catch(()=>showToast('已保存，刷新后查看关联'));
       showToast('已保存');
       if (!keepEditing) setIsEditing(false);
     } catch (e) {
@@ -899,38 +906,30 @@ export default function Home() {
     img: ({ src, alt }) => (
       <img src={src} alt={alt || ''} onClick={() => setLightboxSrc(src)} className="cursor-zoom-in" loading="lazy" />
     ),
-    text: ({ children }) => <AutoLinkedText>{children}</AutoLinkedText>,
+    a: ({href,children,title}) => {
+      const id = href?.match(/^#wiki-([\w-]+)$/)?.[1];
+      if (!id) return <a href={href} title={title}>{children}</a>;
+      const target = allFiles.find(f=>f.id===id);
+      return target ? <button type="button" title={target.path} className="text-blue-600 underline underline-offset-2 dark:text-blue-400" onClick={()=>openFile(target)}>{children}</button>
+        : <span title="目标文章不在当前目录中">{children}</span>;
+    },
   };
 
-  const linkifyText = (text) => {
-    if (!text || !linkableDocs.length) return text;
-    let nodes = [text];
-    for (const doc of linkableDocs) {
-      const next = [];
-      for (const node of nodes) {
-        if (typeof node !== 'string') { next.push(node); continue; }
-        let rest = node;
-        let idx;
-        while ((idx = rest.indexOf(doc.name)) !== -1) {
-          if (idx > 0) next.push(rest.slice(0, idx));
-          next.push(
-            <a key={doc.id + '-' + next.length} href={'#' + doc.id} title={'打开：' + doc.name}
-              onClick={(e) => { e.preventDefault(); const target = allFiles.find((f) => f.id === doc.id); if (target) openFile(target); }}
-              className="text-blue-600 underline decoration-blue-300 underline-offset-2 hover:decoration-blue-600 dark:text-blue-400">{doc.name}</a>
-          );
-          rest = rest.slice(idx + doc.name.length);
-        }
-        if (rest) next.push(rest);
-      }
-      nodes = next;
-    }
-    return nodes;
+  const selectTag = tag => {
+    setSearchQuery('#'+tag);
+    document.getElementById('article-scroll-area')?.scrollTo(0,0);
   };
 
-  const AutoLinkedText = ({ children }) => {
-    const text = flattenText(children);
-    if (!text) return children;
-    return <>{linkifyText(text)}</>;
+  const insertArticle = (file,[from,to]) => {
+    const start = from ?? markdownContent.length;
+    const label = file.name.replace(/[\\[\]]/g, ch=>'\\'+ch);
+    const link = '['+label+'](#wiki-'+file.id+')';
+    setMarkdownContent(markdownContent.slice(0,start)+link+markdownContent.slice(to ?? start));
+    requestAnimationFrame(()=>{
+      const el=document.querySelector('.w-md-editor textarea');
+      el?.focus();
+      el?.setSelectionRange(start+link.length,start+link.length);
+    });
   };
 
   // ===== 左栏树操作：提示 / 就地重命名 / 删除 / 新建 / 拖拽 / 右键菜单 =====
@@ -1369,6 +1368,7 @@ export default function Home() {
           {recent[0] && <span>最近更新 {shortDate(recent[0].updated_at)}</span>}
         </div>
 
+        <TagCloud files={allFiles} select={selectTag} />
         {continueFile && (
           <button type="button" onClick={() => openFile(continueFile)} className="mt-6 flex w-full items-center gap-4 rounded-xl border border-blue-100 bg-gradient-to-r from-blue-50/70 to-white px-5 py-3.5 text-left transition hover:border-blue-300 dark:border-blue-900 dark:from-blue-950/40 dark:to-zinc-950">
             <span className="flex-none text-[11.5px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">继续</span>
@@ -1557,8 +1557,12 @@ export default function Home() {
 
   const renderSearchPage = () => {
     const query = searchQuery.trim().toLowerCase();
-    const matchedFolders = allFolders.filter(folder => folder.name.toLowerCase().includes(query) || folder.path.toLowerCase().includes(query));
-    const matchedFiles = allFiles.filter(file => file.name.toLowerCase().includes(query) || file.path.toLowerCase().includes(query));
+    const tag = query.startsWith('#') ? query.slice(1) : null;
+    const matchedFolders = tag!==null ? [] : allFolders.filter(folder => folder.name.toLowerCase().includes(query) || folder.path.toLowerCase().includes(query));
+    const matchedFiles = allFiles.filter(file => {
+      const tagged = file.tags?.some(t=>tag!==null ? !tag || t.toLowerCase()===tag : t.toLowerCase().includes(query));
+      return tag!==null ? tagged : tagged || file.name.toLowerCase().includes(query) || file.path.toLowerCase().includes(query);
+    });
 
     return (
       <div className="mx-auto max-w-[900px] px-4 py-6 sm:px-8 sm:py-12">
@@ -1636,6 +1640,7 @@ export default function Home() {
           </time>
         )}
 
+        {ready && activeFile && !isEditing && <NoteTags key={activeFile.id} file={activeFile} admin={isAdmin} select={selectTag} refresh={refreshIndex} />}
         <div className="mt-4 flex flex-wrap items-center gap-2 border-b border-zinc-200 pb-4 dark:border-zinc-800">
           {isAdmin && ready && !isEditing && activeFile && (
             <button className="inline-flex items-center gap-1.5 rounded-md border border-zinc-200 px-2.5 py-1.5 text-[12.5px] hover:text-blue-600 dark:border-zinc-800" onClick={() => setRecovery({ doc: { id: activeFileId, name: activeTitle, content: markdownContent, updatedAt } })}>
@@ -1651,6 +1656,7 @@ export default function Home() {
           </button>
           {isEditing && (
             <>
+              <InsertLink files={allFiles} current={activeFileId} insert={insertArticle} disabled={saving.current} />
               <button type="button" disabled={saveState === '保存中…'} onClick={applySpacing} className="rounded-md border px-2.5 py-1.5 text-xs hover:text-blue-500">整理中英文间距</button>
               <button type="button" disabled={isUploading || saveState === '保存中…'} onClick={cancelEditing} className="ml-auto rounded-md border px-3 py-1.5 text-sm hover:text-blue-500">{dirty ? '取消编辑' : '返回阅读'}</button>
             </>
@@ -1684,12 +1690,13 @@ export default function Home() {
           </div>
         ) : (
           <div className="prose prose-zinc dark:prose-invert mt-6 max-w-none prose-headings:tracking-tight prose-a:text-blue-600 prose-pre:bg-[#18181b] prose-pre:text-zinc-100 prose-h1:mt-10 prose-h1:mb-4 prose-h1:border-b prose-h1:border-zinc-200 prose-h1:pb-2 prose-h1:text-[20px] prose-h1:font-semibold dark:prose-h1:border-zinc-800">
-            <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeRaw, rehypeKatex]} components={mdComponents}>
+            <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, noteLinks]} rehypePlugins={[rehypeRaw, rehypeKatex]} components={mdComponents}>
               {markdownContent || ' '}
             </ReactMarkdown>
           </div>
         )}
 
+        {!isEditing && ready && activeFile && <Connections file={activeFile} files={allFiles} open={openFile} />}
         {!isEditing && (<div className="mt-12 flex items-center justify-between gap-4 border-t border-zinc-200 pt-5 dark:border-zinc-800">
           {previousFile ? (
             <button type="button" onClick={() => openFile(previousFile)} className="min-w-0 text-left text-[13px] text-zinc-500 hover:text-blue-600">
@@ -1758,7 +1765,7 @@ export default function Home() {
             value={searchQuery}
             onChange={(e) => { if (!isEditing || cancelEditing()) setSearchQuery(e.target.value); }}
             ref={searchInputRef}
-            placeholder="搜索芯片、器件、协议… (Ctrl+K)"
+            placeholder="搜索文章、正文、#标签 (Ctrl+K)"
             className="w-full rounded-md border border-zinc-200 bg-transparent py-1.5 pl-8 pr-3 text-[13px] outline-none transition focus:border-blue-400 dark:border-zinc-800"
           />
         </div>

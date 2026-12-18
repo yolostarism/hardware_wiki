@@ -1,4 +1,5 @@
 'use server'; // 这一行极其重要！告诉 Next.js 这是要在服务器上运行的安全代码
+import { knowledgeIndex } from '../lib/knowledge.mjs';
 import { sql } from '@vercel/postgres';
 import { neonConfig } from '@neondatabase/serverless';
 import { ProxyAgent, fetch as undiciFetch } from 'undici';
@@ -61,8 +62,9 @@ export async function getSessionRole() {
 export async function getDirectories() {
   try {
     return await cached('directories', async () => {
-      const { rows } = await sql`SELECT * FROM directories WHERE trash_root IS NULL ORDER BY created_at ASC;`;
-      return { success: true, data: rows };
+      const { rows } = await sql`SELECT dir.*, doc.content AS body FROM directories dir
+        LEFT JOIN documents doc ON dir.id=doc.id WHERE dir.trash_root IS NULL ORDER BY dir.created_at ASC;`;
+      return { success: true, data: knowledgeIndex(rows) };
     });
   } catch (error) {
     return { success: false, error: error.message };
@@ -249,4 +251,18 @@ export async function getLibraryStats() {
   } catch (error) {
     return { success: false, error: error.message };
   }
+}
+
+export async function setWikiTags(id, tags) {
+  if (!(await isOwner(sql))) return DENIED;
+  if (tags !== null) {
+    if (!Array.isArray(tags) || tags.length > 12 || tags.some(t=>typeof t !== 'string' || !t.trim() || t.length > 32 || /[#，、,\n]/.test(t)))
+      return { success:false, error:'最多 12 个标签，每个不超过 32 字，无需输入 #。' };
+    tags = [...new Map(tags.map(t=>[t.trim().toLowerCase(),t.trim()])).values()];
+  }
+  const result = await sql`UPDATE directories SET wiki_tags =
+    CASE WHEN ${tags===null}::boolean THEN NULL ELSE ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(tags || [])}::jsonb)) END
+    WHERE id=${id} AND type='file' AND trash_root IS NULL RETURNING id`;
+  bustCache();
+  return result.rows.length ? {success:true} : {success:false,error:'文章已不存在，请刷新。'};
 }
