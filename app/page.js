@@ -23,28 +23,12 @@ const generateId = () => Math.random().toString(36).substr(2, 9);
 const RECENT_DOCS_KEY = 'pzp_wiki_recent_docs';
 const FAVORITE_DOCS_KEY = 'pzp_wiki_favorite_docs';
 const READING_POSITIONS_KEY = 'pzp_wiki_reading_positions';
-const AUTO_SPACING_KEY = 'pzp_wiki_auto_spacing';
+import { formatMarkdownSpacing } from '../lib/spacing.mjs';
 
-const addCjkAsciiSpacing = (text) => {
-  if (!text) return '';
-  return text
-    .replace(/([\p{Script=Han}])([A-Za-z0-9])/gu, '$1 $2')
-    .replace(/([A-Za-z0-9])([\p{Script=Han}])/gu, '$1 $2');
-};
-
-const formatMarkdownSpacing = (markdown) => {
-  if (!markdown) return '';
-  return markdown
-    .split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/g)
-    .map((block, index) => {
-      if (index % 2 === 1) return block;
-      return block
-        .split(/(`[^`\n]*`)/g)
-        .map((part, partIndex) => partIndex % 2 === 1 ? part : addCjkAsciiSpacing(part))
-        .join('');
-    })
-    .join('');
-};
+const draftKey = id => 'wiki_draft:' + id;
+function clearDraft(id) {
+  try { sessionStorage.removeItem(draftKey(id)); } catch {}
+}
 
 export default function Home() {
   const [userRole, setUserRole] = useState(null);
@@ -68,8 +52,9 @@ export default function Home() {
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedFolderIds, setExpandedFolderIds] = useState([]);
   const [moveTargetQuery, setMoveTargetQuery] = useState('');
-  const [autoSaveStatus, setAutoSaveStatus] = useState('idle');
-  const [autoSpacingEnabled, setAutoSpacingEnabled] = useState(true);
+  const [saveState, setSaveState] = useState('');
+  const saving = useRef(false);
+  const [ready, setReady] = useState(false);
   const lastSavedContentRef = useRef('');
   const [navOpen, setNavOpen] = useState({});
   const [draftNode, setDraftNode] = useState(null);
@@ -103,7 +88,7 @@ export default function Home() {
 
     setRecentDocs(JSON.parse(localStorage.getItem(RECENT_DOCS_KEY) || '[]'));
     setFavoriteDocs(JSON.parse(localStorage.getItem(FAVORITE_DOCS_KEY) || '[]'));
-    setAutoSpacingEnabled(localStorage.getItem(AUTO_SPACING_KEY) !== 'false');
+
   }, []);
 
   useEffect(() => {
@@ -192,40 +177,49 @@ export default function Home() {
     localStorage.setItem(READING_POSITIONS_KEY, JSON.stringify(positions));
   };
 
-  useEffect(() => {
-    if (!isEditing || !activeFileId) return;
-    if (markdownContent === lastSavedContentRef.current) {
-      setAutoSaveStatus('saved');
-      return;
-    }
-
-    setAutoSaveStatus('pending');
-    const timer = setTimeout(async () => {
-      setAutoSaveStatus('saving');
-      const contentToSave = autoSpacingEnabled ? formatMarkdownSpacing(markdownContent) : markdownContent;
-      if (contentToSave !== markdownContent) setMarkdownContent(contentToSave);
-      const res = await updateDocument(activeFileId, contentToSave);
-      if (openedId.current !== activeFileId) return;
-      if (res.success) {
-        setUpdatedAt(res.updatedAt);
-        lastSavedContentRef.current = contentToSave;
-        setAutoSaveStatus('saved');
-      } else {
-        setAutoSaveStatus('error');
-      }
-    }, 5000);
-
-    return () => clearTimeout(timer);
-  }, [isEditing, activeFileId, markdownContent, autoSpacingEnabled]);
-
   const isFavorite = activeFile ? favoriteDocs.some(doc => doc.id === activeFile.id) : false;
-  const autoSaveLabel = {
-    idle: '',
-    pending: '等待自动保存',
-    saving: '自动保存中...',
-    saved: '已保存',
-    error: '自动保存失败'
-  }[autoSaveStatus] || '';
+  const dirty = isEditing && markdownContent !== lastSavedContentRef.current;
+  useEffect(() => {
+    if (!isEditing) return;
+    if (!dirty) { clearDraft(activeFileId); return; }
+    try {
+      sessionStorage.setItem(draftKey(activeFileId), JSON.stringify({ content: markdownContent, updatedAt }));
+    } catch {
+      setSaveState('本地草稿写入失败，请及时保存');
+    }
+    const warn = e => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty, markdownContent, activeFileId, isEditing, updatedAt]);
+
+  const beginEditing = () => {
+    if (!ready) return;
+    setSaveState('');
+    try {
+      const draft = JSON.parse(sessionStorage.getItem(draftKey(activeFileId)) || 'null');
+      if (typeof draft?.content === 'string' && draft.content !== markdownContent) {
+        if (draft.updatedAt !== updatedAt) {
+          if (window.confirm('云端正文已更新。确认丢弃旧草稿并打开最新版？')) { clearDraft(activeFileId); setIsEditing(true); }
+          return;
+        }
+        if (window.confirm('发现本标签页的草稿。确定恢复，取消则丢弃草稿并编辑原文。')) setMarkdownContent(draft.content);
+        else clearDraft(activeFileId);
+      }
+    } catch {}
+    setIsEditing(true);
+  };
+
+  const cancelEditing = () => {
+    if (saving.current || isUploading) { showToast('请等待保存或上传完成'); return false; }
+    if (dirty && !window.confirm('放弃未保存的修改，返回阅读？')) return false;
+    if (isEditing) {
+      clearDraft(activeFileId);
+      setMarkdownContent(lastSavedContentRef.current);
+      setIsEditing(false);
+      setSaveState('');
+    }
+    return true;
+  };
 
   const loadTreeData = async () => {
     setIsLoading(true);
@@ -259,6 +253,8 @@ export default function Home() {
   };
 
   const handleLogout = async () => {
+    if (!cancelEditing()) return;
+    openedId.current = null;
     await logout();
     setUserRole('guest');
     setIsEditing(false);
@@ -304,13 +300,13 @@ export default function Home() {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault();
         handleSave(true);
-      } else if (event.key === 'Escape') {
-        setIsEditing(false);
+      } else if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) {
+        cancelEditing();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isEditing, markdownContent, autoSpacingEnabled, activeFileId]);
+  }, [isEditing, markdownContent, isUploading, activeFileId, updatedAt]);
 
   useEffect(() => {
     const q = searchQuery.trim();
@@ -391,25 +387,30 @@ export default function Home() {
   };
 
   const openFile = async (file) => {
+    if (!cancelEditing()) return;
+    openedId.current = null;
     if (!file) return;
     setNavDrawer(false);
     setActiveFileId(file.id);
     setActiveFolderId(file.parentKey || file.parent_id || null);
     setSearchQuery('');
     openedId.current = file.id;
+    setReady(false);
     setUpdatedAt(null);
     setActiveTitle(file.name);
     setIsEditing(false);
     setMarkdownContent("加载云端数据中...");
     persistRecentDoc(file);
-    const res = await getDocument(file.id);
+    const res = await getDocument(file.id).catch(() => ({ success: false }));
     if (openedId.current !== file.id) return;
     if (res.success) {
       setUpdatedAt(res.updatedAt);
       setMarkdownContent(res.content);
       lastSavedContentRef.current = res.content;
-      setAutoSaveStatus('saved');
+      setReady(true);
       restoreReadingPosition(file.id);
+    } else {
+      setMarkdownContent('文章加载失败，请重新打开。');
     }
   };
 
@@ -442,29 +443,35 @@ export default function Home() {
   };
 
   const handleSave = async (keepEditing = false) => {
-    const contentToSave = autoSpacingEnabled ? formatMarkdownSpacing(markdownContent) : markdownContent;
-    if (contentToSave !== markdownContent) setMarkdownContent(contentToSave);
-    const res = await updateDocument(activeFileId, contentToSave);
-    if (openedId.current !== activeFileId) return;
-    if (res.success) {
+    if (!ready || saving.current || isUploading) return;
+    if (!dirty) { if (!keepEditing) cancelEditing(); return; }
+    saving.current = true;
+    setSaveState('保存中…');
+    try {
+      const res = await updateDocument(activeFileId, markdownContent, updatedAt);
+      if (!res.success) throw new Error(res.error || '请重试');
+      lastSavedContentRef.current = markdownContent;
+      clearDraft(activeFileId);
       setUpdatedAt(res.updatedAt);
-      lastSavedContentRef.current = contentToSave;
-      setAutoSaveStatus('saved');
+      setSaveState('');
       showToast('已保存');
       if (!keepEditing) setIsEditing(false);
-    } else {
-      setAutoSaveStatus('error');
-      showToast('保存失败：' + (res.error || '未知错误'));
-    }
+    } catch (e) {
+      setSaveState('保存失败，修改仍保留在编辑器中');
+      showToast(e.message);
+    } finally { saving.current = false; }
   };
 
-  const toggleAutoSpacing = () => {
-    const next = !autoSpacingEnabled;
-    setAutoSpacingEnabled(next);
-    localStorage.setItem(AUTO_SPACING_KEY, String(next));
+  const applySpacing = () => {
+    const next = formatMarkdownSpacing(markdownContent);
+    if (next === markdownContent) { showToast('中英文和数字之间无需补空格'); return; }
+    setMarkdownContent(next);
+    showToast('已补空格，保存后生效');
   };
 
   const openFolder = (folder) => {
+    if (!cancelEditing()) return;
+    openedId.current = null;
     if (!folder) return;
     setActiveFolderId(folder.id);
     setActiveFileId(null);
@@ -473,6 +480,8 @@ export default function Home() {
   };
 
   const openHome = () => {
+    if (!cancelEditing()) return;
+    openedId.current = null;
     setNavDrawer(false);
     setActiveFileId(null);
     setActiveFolderId(null);
@@ -486,6 +495,8 @@ export default function Home() {
   };
 
   const returnFromArticle = () => {
+    if (!cancelEditing()) return;
+    openedId.current = null;
     setActiveFileId(null);
     setIsEditing(false);
     if (!activeFolder) openHome();
@@ -957,6 +968,7 @@ export default function Home() {
   };
 
   const handleDeleteNode = async (node) => {
+    if (isEditing) { showToast('请先保存或退出编辑'); return; }
     if (!isAdmin || !node) return;
     setMenuState(null);
     const isFolder = node.type === 'folder';
@@ -1018,6 +1030,7 @@ export default function Home() {
   };
 
   const handleCreateNode = (parentId, type) => {
+    if (isEditing) { showToast('请先保存或退出编辑'); return; }
     if (!isAdmin) return;
     setMenuState(null);
     if (parentId !== 'root') setNavOpen(prev => ({ ...prev, [parentId]: true }));
@@ -1028,6 +1041,7 @@ export default function Home() {
   const cancelDraft = () => setDraftNode(null);
 
   const commitDraft = async () => {
+    if (isEditing) { showToast('请先保存或退出编辑'); return; }
     if (!draftNode) return;
     const name = draftNode.name.trim();
     if (!name) { setDraftNode(null); return; }
@@ -1620,16 +1634,17 @@ export default function Home() {
 
         <div className="mt-4 flex flex-wrap items-center gap-2 border-b border-zinc-200 pb-4 dark:border-zinc-800">
           {isUploading && <span className="animate-pulse text-[12px] text-blue-500">图片上传中…</span>}
-          {isEditing && autoSaveLabel && (
-            <span className={cx('text-[12px]', autoSaveStatus === 'error' ? 'text-red-500' : 'text-zinc-400')}>{autoSaveLabel}</span>
-          )}
+          {isEditing && <span role="status" className="text-xs text-zinc-500">
+            {saveState || (dirty ? '草稿仅在本标签页，尚未保存' : '无未保存修改')}
+          </span>}
           <button type="button" onClick={toggleFavoriteDoc} className={cx('inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12.5px] transition', isFavorite ? 'border-yellow-300 bg-yellow-50 text-yellow-800 dark:border-yellow-900 dark:bg-yellow-900/20 dark:text-yellow-200' : 'border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900')}>
             <Star size={13} /> {isFavorite ? '已收藏' : '收藏'}
           </button>
           {isEditing && (
-            <button type="button" onClick={toggleAutoSpacing} className={cx('inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12.5px] transition', autoSpacingEnabled ? 'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-200' : 'border-zinc-200 text-zinc-500 dark:border-zinc-800 dark:text-zinc-400')}>
-              Auto spacing {autoSpacingEnabled ? 'ON' : 'OFF'}
-            </button>
+            <>
+              <button type="button" disabled={saveState === '保存中…'} onClick={applySpacing} className="rounded-md border px-2.5 py-1.5 text-xs hover:text-blue-500">整理中英文间距</button>
+              <button type="button" disabled={isUploading || saveState === '保存中…'} onClick={cancelEditing} className="ml-auto rounded-md border px-3 py-1.5 text-sm hover:text-blue-500">{dirty ? '取消编辑' : '返回阅读'}</button>
+            </>
           )}
           {isAdmin && activeFile && !isEditing && (
             <button type="button" onClick={() => startMovingFile(activeFile)} className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-zinc-200 px-2.5 py-1.5 text-[12.5px] text-zinc-600 transition hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900">
@@ -1642,7 +1657,7 @@ export default function Home() {
             </button>
           )}
           {isAdmin && (
-            <button type="button" onClick={() => (isEditing ? handleSave() : setIsEditing(true))} className={cx(isEditing ? 'ml-auto' : '', 'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12.5px] transition', isEditing ? 'bg-green-600 text-white' : 'border border-zinc-200 text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300')}>
+            <button type="button" disabled={!ready || isUploading || saveState === '保存中…' || (isEditing && !dirty)} onClick={() => (isEditing ? handleSave() : beginEditing())} className={cx('disabled:opacity-40', 'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12.5px] transition', isEditing ? 'bg-green-600 text-white' : 'border border-zinc-200 text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300')}>
               {isEditing ? <><Save size={13} /> 保存</> : <><Edit2 size={13} /> 编辑</>}
             </button>
           )}
@@ -1651,8 +1666,9 @@ export default function Home() {
         {isEditing ? (
           <div data-color-mode={theme} className="mt-5" style={{ height: 'calc(100vh - 232px)', minHeight: 420 }} onPaste={handlePaste} onDrop={handleDrop}>
             <MDEditor
-              value={markdownContent || ' '}
-              onChange={setMarkdownContent}
+              value={markdownContent}
+              onChange={value => { if (!saving.current) setMarkdownContent(value ?? ''); }}
+              textareaProps={{ readOnly: saveState === '保存中…' }}
               height="100%"
               previewOptions={{ remarkPlugins: [remarkGfm, remarkMath], rehypePlugins: [rehypeRaw, rehypeKatex] }}
             />
@@ -1731,7 +1747,7 @@ export default function Home() {
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => { if (!isEditing || cancelEditing()) setSearchQuery(e.target.value); }}
             ref={searchInputRef}
             placeholder="搜索芯片、器件、协议… (Ctrl+K)"
             className="w-full rounded-md border border-zinc-200 bg-transparent py-1.5 pl-8 pr-3 text-[13px] outline-none transition focus:border-blue-400 dark:border-zinc-800"

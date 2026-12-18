@@ -150,16 +150,16 @@ export async function searchDocuments(query, limit = 40) {
 }
 
 // 5. 保存文章内容
-export async function updateDocument(id, content) {
+export async function updateDocument(id, content, updatedAt) {
   try {
     if (!(await isOwner(sql))) return DENIED;
     const { rows } = await sql`
-      INSERT INTO documents (id, content, updated_at)
-      VALUES (${id}, ${content}, CURRENT_TIMESTAMP)
-      ON CONFLICT (id) DO UPDATE
-      SET content = EXCLUDED.content, updated_at = CURRENT_TIMESTAMP
+      UPDATE documents SET content = ${content}, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${id}
+        AND date_trunc('milliseconds', updated_at) IS NOT DISTINCT FROM ${updatedAt}::timestamptz
       RETURNING updated_at;
     `;
+    if (!rows.length) return { success: false, error: '文章已在其他地方修改或删除，请先复制草稿，再重新打开文章。' };
     bustCache();
     return { success: true, updatedAt: new Date(rows[0].updated_at).toISOString() };
   } catch (error) {
